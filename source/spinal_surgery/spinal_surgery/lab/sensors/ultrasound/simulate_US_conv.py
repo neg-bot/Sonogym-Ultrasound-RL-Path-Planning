@@ -276,6 +276,47 @@ class USSimulatorConv:
         TGC_map = torch.exp(beta_l_map * self.n_f)
 
         return n_map * TGC_map * self.n_I
+    def apply_convex_geometry(self, US):
+        """
+        US: (N, H, W)
+        returns: (N, H, W) convex (sector) ultrasound image
+        """
+        N, H, W = US.shape
+        device = US.device
+
+        fan_angle = self.us_cfg.get("fan_angle", 60.0)  # degrees
+
+        theta = torch.linspace(
+            -fan_angle / 2,
+             fan_angle / 2,
+             W,
+             device=device
+        ) * torch.pi / 180.0
+
+        r = torch.linspace(0, H, H, device=device)
+
+        R, Theta = torch.meshgrid(r, theta, indexing="ij")
+
+        X = R * torch.sin(Theta)
+        Z = R * torch.cos(Theta)
+
+        x_norm = X / (X.abs().max() + 1e-6)
+        z_norm = 2.0 * (Z / (Z.max() + 1e-6)) - 1.0
+
+        grid = torch.stack([x_norm, z_norm], dim=-1)  # (H, W, 2)
+        grid = grid.unsqueeze(0).repeat(N, 1, 1, 1)
+
+        US = US.unsqueeze(1)  # (N,1,H,W)
+        US = F.grid_sample(
+            US,
+            grid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=True,
+        )
+        US = US.squeeze(1)
+
+        return US        
 
     def simulate_US_image(self, label_img: torch.Tensor, if_noise=True):
         """
@@ -387,7 +428,8 @@ class USSimulatorConv:
             noise_map = self.generate_noise_map(label_img=label_img)
 
             US = US + noise_map
-
+        # APPLY CONVEX GEOMETRY HERE
+        US = self.apply_convex_geometry(US)
         return US
 
     def simulate_US_image_given_rand_map(

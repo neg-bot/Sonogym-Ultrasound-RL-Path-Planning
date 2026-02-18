@@ -86,8 +86,8 @@ agent:
   experiment:
     directory: "US_guidance"
     experiment_name: "PPO_US"
-    write_interval: auto
-    checkpoint_interval: auto
+    write_interval: 1000 #auto
+    checkpoint_interval: 5000 #auto
 
 
 # Sequential trainer
@@ -96,3 +96,9 @@ trainer:
   class: SequentialTrainer
   timesteps: 500000
   environment_info: log
+probe:   #i added this part
+  type: convex          # <<< KEY
+  #radius: 60             # mm, typical convex probe
+  fan_angle: 60          # degrees (50–90 common)
+  depth: 0.16            # mm (matches image height)
+

@@ -23,8 +23,8 @@ motion_planning:
 
 observation: 
   3D: False
-  mode: 'US' # 'seg', 'CT', 'US'
-  scale: 0.02 # 0.02 for datacollection, 0.1 for learning-based
+  mode: 'seg' # 'seg', 'CT', 'US'
+  scale: 1.0 # 0.02 for datacollection, 0.1 for learning-based
   scale_net: 0.1
 action: 
   mode: 'continuous' # 'discrete', 'continuous'
@@ -35,15 +35,20 @@ reward:
   w_pos: 0.03
 
 sim:
-  episode_length: 10 # 5 only for testing
+  episode_length: 200 # 5 only for testing
   patient_xz_range: [[100, 70, 1.0], [180, 200, 3.0]]
   patient_xz_init_range: [[100, 70, 1.5], [180, 200, 3.5]]
-  if_use_ct: True
+  if_use_ct: False     #True
   ct_range: [-300, 3000]
-  us: 'net' # 'conv', 'net', 'both'
+  us: 'conv' # 'conv', 'net', 'both'     #net-> GAN-based ultrasound
   vis_us: True
-  vis_int: 5
-  vis_seg_map: True
+  vis_int: 20
+  vis_seg_map: False ## True
+probe:   #i added this part
+  type: convex          # <<< KEY
+  #radius: 60             # mm, typical convex probe
+  fan_angle: 60          # degrees (50–90 common)
+  depth: 0.16            # mm (matches image height)
 
 if_record_traj: True
 record_path: /recordings/robot_US_guidance/

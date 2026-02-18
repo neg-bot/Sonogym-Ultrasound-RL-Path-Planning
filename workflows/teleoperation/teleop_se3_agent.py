@@ -1,183 +1,142 @@
-# Copyright (c) 2022-2024, The Isaac Lab Project Developers.
-# All rights reserved.
-#
+# Copyright (c) 2022-2024
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Script to run a keyboard teleoperation with Isaac Lab manipulation environments."""
-
-"""Launch Isaac Sim Simulator first."""
+"""
+Keyboard teleoperation for SonoGym ultrasound guidance task (Isaac Lab 5.x).
+"""
 
 import argparse
+import cProfile
 
 from isaaclab.app import AppLauncher
 
-# add argparse arguments
-parser = argparse.ArgumentParser(
-    description="Keyboard teleoperation for Isaac Lab environments."
-)
-parser.add_argument(
-    "--disable_fabric",
-    action="store_true",
-    default=False,
-    help="Disable fabric and use USD I/O operations.",
-)
-parser.add_argument(
-    "--num_envs", type=int, default=50, help="Number of environments to simulate."
-)
-parser.add_argument(
-    "--teleop_device",
-    type=str,
-    default="keyboard",
-    help="Device for interacting with environment",
-)
-parser.add_argument(
-    "--task",
-    type=str,
-    default="Isaac-robot-US-guidance-v0",
-    help="Name of the task.",
-)
-parser.add_argument(
-    "--sensitivity", type=float, default=5.0, help="Sensitivity factor."
-)
-# append AppLauncher cli args
+# -----------------------------------------------------------------------------
+# CLI
+# -----------------------------------------------------------------------------
+parser = argparse.ArgumentParser(description="Keyboard teleoperation (US guidance)")
+parser.add_argument("--task", type=str, default="Isaac-robot-US-guidance-v0")
+parser.add_argument("--num_envs", type=int, default=8)
+parser.add_argument("--disable_fabric", action="store_true", default=False)
 AppLauncher.add_app_launcher_args(parser)
-# parse the arguments
 args_cli = parser.parse_args()
 
-# launch omniverse app
-app_launcher = AppLauncher(headless=args_cli.headless)
+# -----------------------------------------------------------------------------
+# Launch Isaac Sim FIRST
+# -----------------------------------------------------------------------------
+#app_launcher = AppLauncher(headless=args_cli.headless)
+app_launcher = AppLauncher(
+    headless=args_cli.headless,
+    enable_cameras=args_cli.enable_cameras,)
 simulation_app = app_launcher.app
 
-"""Rest everything follows."""
-
-
-import gymnasium as gym
+# -----------------------------------------------------------------------------
+# Imports AFTER SimulationApp
+# -----------------------------------------------------------------------------
 import torch
+import gymnasium as gym
 
-from isaaclab.devices import Se3Gamepad, Se3Keyboard, Se3SpaceMouse
-from isaaclab.managers import TerminationTermCfg as DoneTerm
-
-import isaaclab_tasks  # noqa: F401
-from isaaclab_tasks.manager_based.manipulation.lift import mdp
+import isaaclab_tasks  # registers default tasks
 from isaaclab_tasks.utils import parse_env_cfg
-import spinal_surgery
-import cProfile
-import wandb
-import time
+
+from isaaclab.devices import Se3Keyboard
+from isaaclab.devices import Se3KeyboardCfg
+
+# Register SonoGym task
+import spinal_surgery.tasks.robot_US_guidance  # noqa: F401
 
 
-def pre_process_actions(
-    delta_pose: torch.Tensor, gripper_command: bool
-) -> torch.Tensor:
-    """Pre-process actions for the environment."""
-    # compute actions based on environment
-    if (
-        "Reach" in args_cli.task
-        or "guidance" in args_cli.task
-        or "surgery" in args_cli.task
-        or "US" in args_cli.task
-    ):
-        # note: reach is the only one that uses a different action space
-        # compute actions
-        return delta_pose
-    else:
-        # resolve gripper command
-        gripper_vel = torch.zeros(delta_pose.shape[0], 1, device=delta_pose.device)
-        gripper_vel[:] = -1.0 if gripper_command else 1.0
-        # compute actions
-        return torch.concat([delta_pose, gripper_vel], dim=1)
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+def _as_torch(x, device):
+    """Convert numpy / list / tensor to torch.Tensor on correct device."""
+    if isinstance(x, torch.Tensor):
+        return x.to(device=device, dtype=torch.float32)
+    return torch.as_tensor(x, device=device, dtype=torch.float32)
 
 
+def _make_actions(delta_pose_raw, device, num_envs):
+    """
+    Map SE(3) keyboard delta to US-guidance action space.
+
+    Keyboard gives:
+        [dx, dy, dz, droll, dpitch, dyaw]
+
+    US guidance expects:
+        [dx, dy, dz]
+    """
+    dp = _as_torch(delta_pose_raw, device=device).flatten()
+
+    # Translation only
+    transl = dp[:3]
+
+    # IMPORTANT: scale (keyboard deltas are tiny)
+    transl = 5.0 * transl
+
+    # (num_envs, 3)
+    return transl.unsqueeze(0).repeat(num_envs, 1)
+
+
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
 def main():
-    """Running keyboard teleoperation with Isaac Lab manipulation environment."""
-    # parse configuration
+    # Parse env config
     env_cfg = parse_env_cfg(
         args_cli.task,
         device=args_cli.device,
         num_envs=args_cli.num_envs,
         use_fabric=not args_cli.disable_fabric,
     )
-    # modify configuration
-    if hasattr(env_cfg, "terminations"):
-        env_cfg.terminations.time_out = None
-    if "Lift" in args_cli.task:
-        # set the resampling time range to large number to avoid resampling
-        env_cfg.commands.object_pose.resampling_time_range = (1.0e9, 1.0e9)
-        # add termination condition for reaching the goal otherwise the environment won't reset
-        env_cfg.terminations.object_reached_goal = DoneTerm(
-            func=mdp.object_reached_goal
-        )
 
-    # init wandb
-    wandb.init(project=args_cli.task, config=env_cfg)
-    # create environment
+    # Create environment
     env = gym.make(args_cli.task, cfg=env_cfg)
-    # check environment name (for reach , we don't allow the gripper)
-    if "Reach" in args_cli.task:
-        omni.log.warn(
-            f"The environment '{args_cli.task}' does not support gripper control. The device command will be ignored."
-        )
 
-    # create controller
-    if args_cli.teleop_device.lower() == "keyboard":
-        teleop_interface = Se3Keyboard(
-            pos_sensitivity=0.05 * args_cli.sensitivity,
-            rot_sensitivity=0.05 * args_cli.sensitivity,
-        )
-    elif args_cli.teleop_device.lower() == "spacemouse":
-        teleop_interface = Se3SpaceMouse(
-            pos_sensitivity=0.05 * args_cli.sensitivity,
-            rot_sensitivity=0.005 * args_cli.sensitivity,
-        )
-    elif args_cli.teleop_device.lower() == "gamepad":
-        teleop_interface = Se3Gamepad(
-            pos_sensitivity=0.1 * args_cli.sensitivity,
-            rot_sensitivity=0.1 * args_cli.sensitivity,
-        )
-    else:
-        raise ValueError(
-            f"Invalid device interface '{args_cli.teleop_device}'. Supported: 'keyboard', 'spacemouse'."
-        )
-    # add teleoperation key for env reset
-    teleop_interface.add_callback("L", env.reset)
-    # print helper for keyboard
+    print(f"[INFO] env.action_space = {env.action_space}")
+    print(f"[INFO] num_envs = {env.unwrapped.num_envs}")
+
+    # Keyboard device (CFG-BASED API, REQUIRED)
+    kb_cfg = Se3KeyboardCfg(
+        pos_sensitivity=0.05,
+        rot_sensitivity=0.05,
+    )
+    teleop_interface = Se3Keyboard(kb_cfg)
+
     print(teleop_interface)
 
-    # reset environment
+    # Reset
     env.reset()
     teleop_interface.reset()
-    if hasattr(env, "max_episode_length"):
-        env.max_episode_length = 10000
 
-    # simulate environment
-    step = 0
+    # -----------------------------------------------------------------------------
+    # Simulation loop
+    # -----------------------------------------------------------------------------
     while simulation_app.is_running():
-        # run everything in inference mode
         with torch.inference_mode():
-            step += 1
-            # get keyboard command
-            delta_pose, gripper_command = teleop_interface.advance()
-            delta_pose = delta_pose.astype("float32")
-            # convert to torch
-            delta_pose = torch.tensor(delta_pose, device=env.unwrapped.device).repeat(
-                env.unwrapped.num_envs, 1
-            )
-            # pre-process actions
-            actions = pre_process_actions(delta_pose, gripper_command)
+            # IMPORTANT: advance() returns ONLY ONE value
+            delta_pose = teleop_interface.advance()
 
-            # apply actions
+            actions = _make_actions(
+                delta_pose_raw=delta_pose,
+                device=env.unwrapped.device,
+                num_envs=env.unwrapped.num_envs,
+            )
+
             env.step(actions)
 
-    # close the simulator
     env.close()
 
 
+# -----------------------------------------------------------------------------
+# Entry point
+# -----------------------------------------------------------------------------
 if __name__ == "__main__":
-    # run the main function
     profiler = cProfile.Profile()
     profiler.enable()
+
     main()
+
     profiler.disable()
-    profiler.dump_stats("play_stats.prof")
-    # close sim app
+    profiler.dump_stats("teleop_stats.prof")
     simulation_app.close()
+

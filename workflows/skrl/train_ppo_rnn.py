@@ -213,7 +213,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     )
 
     # Configure and instantiate the RL trainer
-    cfg_trainer = {"timesteps": 200000, "headless": True}
+    cfg_trainer = {"timesteps": 200000, "headless": True, "checkpoint_interval": 10000}
     trainer = SequentialTrainer(cfg=cfg_trainer, env=env, agents=ppol_agent)
 
     # start training

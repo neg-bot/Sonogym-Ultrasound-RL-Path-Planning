@@ -12,6 +12,8 @@ from isaaclab.assets import (
     RigidObject,
 )
 from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
+#for new file
+from spinal_surgery.lab.sensors.ultrasound.us_clarity import us_clarity_score
 from isaaclab.sim import SimulationContext
 from isaaclab.utils import configclass
 from isaaclab.actuators import ImplicitActuatorCfg
@@ -52,7 +54,11 @@ from spinal_surgery.lab.kinematics.vertebra_viewer import VertebraViewer
 import cProfile
 import wandb
 import os
-
+import torch.nn.functional as F
+#camera 
+from isaaclab.sensors import Camera
+from isaaclab.sensors.camera import CameraCfg
+from isaaclab.sim.spawners.sensors import PinholeCameraCfg
 scene_cfg = YAML().load(
     open(f"{PACKAGE_DIR}/tasks/robot_US_guidance/cfgs/robotic_US_guidance.yaml", "r")
 )
@@ -177,9 +183,11 @@ class roboticUSEnvCfg(DirectRLEnvCfg):
     episode_length_s = scene_cfg["sim"]["episode_length"]  # 300
     action_scale = 1
     action_space = 3
-    observation_space = [1, 150, 200]
+    observation_space = [1, 240, 200] #[1, 150, 200]
     state_space = 0
     observation_scale = scene_cfg["observation"]["scale"]
+    VERTEBRA_LABEL_ID = 7
+    KIDNEY_LABEL_ID = 15
 
     # simulation
     sim: sim_utils.SimulationCfg = sim_utils.SimulationCfg(
@@ -192,15 +200,68 @@ class roboticUSEnvCfg(DirectRLEnvCfg):
 
     # scene
     scene: InteractiveSceneCfg = InteractiveSceneCfg(
-        num_envs=100, env_spacing=4.0, replicate_physics=False
+        num_envs=8, env_spacing=4.0, replicate_physics=False   #I have changed the number of env from 100 to 8
     )
 
 
 class roboticUSEnv(DirectRLEnv):
     cfg: roboticUSEnvCfg
+    def _warp_label_to_convex(self, img: torch.Tensor, fan_angle_deg: float = 60.0) -> torch.Tensor:
+
+        B, C, H, W = img.shape
+        device = img.device
+
+        fan_angle = fan_angle_deg * torch.pi / 180.0
+
+        yy, xx = torch.meshgrid(
+            torch.linspace(0, H - 1, H, device=device),
+            torch.linspace(0, W - 1, W, device=device),
+            indexing="ij"
+        )
+
+        # normalize coordinates
+        x = (xx - (W - 1) / 2.0) / ((W - 1) / 2.0)     # center horizontally
+        y = yy / H                      # depth from top
+
+        # polar coordinates (origin at top-center)
+        r = y
+        theta = x * (fan_angle / 2.0)
+
+        # convert polar -> rectangular sampling coords
+        x_src = torch.tan(theta) * r
+        y_src = 2.0 * r - 1.0 
+
+        # normalize to [-1,1] for grid_sample
+        x_src = torch.tan(theta) * r
+        y_src = 2.0 * y_src - 1.0
+        
+        x_src = torch.clamp(x_src, -1.0, 1.0)
+
+        grid = torch.stack([x_src, y_src], dim=-1)          # (H,W,2)
+        grid = grid.unsqueeze(0).repeat(B, 1, 1, 1)         # (B,H,W,2)
+        warped = F.grid_sample(
+            img,
+            grid,
+            mode="nearest",          # keep discrete labels (also fine for US if you want)
+            padding_mode="zeros",
+            align_corners=True,
+        )
+        valid = (x.abs() <= 1.0)
+        warped = warped * valid.unsqueeze(0).unsqueeze(0)
+        return warped
 
     def __init__(self, cfg: roboticUSEnvCfg, render_mode: str | None = None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
+        # ------------------------------------
+        # Ultrasound-based start/end detection
+        # ------------------------------------
+        self.scan_state = torch.zeros(self.scene.num_envs, device=self.sim.device)
+        # 0 = searching
+        # 1 = scanning (spine found)
+        # 2 = done (end anatomy, e.g. kidney)
+
+        self.prev_us_clarity = torch.zeros(self.scene.num_envs, device=self.sim.device)
+   
 
         if scene_cfg["robot"]["type"] == "kuka":
             self.robot_entity_cfg = SceneEntityCfg(
@@ -465,25 +526,59 @@ class roboticUSEnv(DirectRLEnv):
         # add articulation to scene
         self.scene.articulations["robot_US"] = self.robot
         self.scene.rigid_objects["human"] = self.human
-
-    def _get_observations(self) -> dict:
-        # get human frame
-        self.human_world_poses = self.human.data.body_link_state_w[
-            :, 0, 0:7
-        ]  # these are already the initial poses
-        # define world to human poses
-        self.world_to_human_pos, self.world_to_human_rot = (
-            self.human_world_poses[:, 0:3],
-            self.human_world_poses[:, 3:7],
+        # --------------------------------------------------
+        # RGB CAMERA (third-person debug camera)
+        # --------------------------------------------------
+        self.rgb_camera = Camera(
+            CameraCfg(
+                prim_path="/World/envs/env_.*/ThirdPersonCamera",
+                width=640,
+                height=480,
+                data_types=["rgb"],
+                update_period=0.0,  # every sim frame
+                spawn=PinholeCameraCfg(
+                    focal_length=18.0,
+                    focus_distance=500.0,
+                    horizontal_aperture=20.955,
+                    clipping_range=(0.7, 50.0),
+                ),
+                offset=CameraCfg.OffsetCfg(
+                    pos=(-1.8, 0.6, 2.2),
+                    rot=(0.4, -0.7071, 0.05, 0.7071),
+                    convention="local",
+                ),
+            )
         )
-        # get ee pose w
+
+        # register camera in scene
+        self.scene.sensors["third_person_camera"] = self.rgb_camera
+        
+    def us_clarity_score(us_img: torch.Tensor) -> torch.Tensor:
+        """
+        us_img: (B, C, H, W), float or uint
+        returns: (B,) clarity score
+        """
+    # Sobel-like gradient magnitude (cheap + stable)
+        gx = us_img[:, :, :, 1:] - us_img[:, :, :, :-1]
+        gy = us_img[:, :, 1:, :] - us_img[:, :, :-1, :]
+        clarity = gx.abs().mean(dim=(1, 2, 3)) + gy.abs().mean(dim=(1, 2, 3))
+        return clarity
+    def _get_observations(self) -> dict:
+        # -------------------------------------------------
+        # Pose extraction
+        # -------------------------------------------------
+        self.human_world_poses = self.human.data.body_link_state_w[:, 0, 0:7]
+        self.world_to_human_pos = self.human_world_poses[:, 0:3]
+        self.world_to_human_rot = self.human_world_poses[:, 3:7]
+
         self.US_ee_pose_w = self.robot.data.body_state_w[
             :, self.robot_entity_cfg.body_ids[-1], 0:7
         ]
+
         self.num_step += 1
 
-        # torch.cuda.synchronize()  # Ensure previous work is done
-        # start = time.time()
+        # -------------------------------------------------
+        # Observation modes
         if self.observation_mode == "US":
             self.US_slicer.slice_US(
                 self.world_to_human_pos,
@@ -491,11 +586,14 @@ class roboticUSEnv(DirectRLEnv):
                 self.US_ee_pose_w[:, 0:3],
                 self.US_ee_pose_w[:, 3:7],
             )
+
             US_img = (
                 self.US_slicer.us_img_tensor.permute(0, 3, 1, 2)
                 * self.cfg.observation_scale
             )
+
             observations = {"policy": US_img}
+
         elif self.observation_mode == "CT":
             self.US_slicer.slice_label_img(
                 self.world_to_human_pos,
@@ -503,39 +601,98 @@ class roboticUSEnv(DirectRLEnv):
                 self.US_ee_pose_w[:, 0:3],
                 self.US_ee_pose_w[:, 3:7],
             )
+
             CT_img = (
                 self.US_slicer.ct_img_tensor.permute(0, 3, 1, 2)
                 * self.cfg.observation_scale
             )
+
             observations = {"policy": CT_img}
+
         elif self.observation_mode == "seg":
-            self.US_slicer.slice_label_img(
+        # 1) Compute label slice (for RL)
+            self.US_slicer.slice_US(
                 self.world_to_human_pos,
                 self.world_to_human_rot,
                 self.US_ee_pose_w[:, 0:3],
                 self.US_ee_pose_w[:, 3:7],
             )
-            label_img = (
+            seg_img = (
                 self.US_slicer.label_img_tensor.permute(0, 3, 1, 2)
                 * self.cfg.observation_scale
-            )
-            observations = {"policy": label_img}
+            )    
+         # 2) ALSO compute ultrasound slice (for visualization)
+              
+            self._label_for_task = seg_img[:, 0]
+            
+            observations = {"policy": seg_img}
+
         else:
             raise ValueError("Invalid observation mode")
-        # torch.cuda.synchronize()  # Wait for GPU work to finish
-        # end = time.time()
-        # print(end - start)
 
+        # -------------------------------------------------
+        # Semantic navigation logic
+        # -------------------------------------------------
+        if self.observation_mode == "seg" and hasattr(self, "_label_for_task"):
+            label = self._label_for_task          # (B, H, W) convex
+        else:
+            label = self.US_slicer.label_img_tensor[:, :, :, 0]  # rectangular
+
+        vertebra_visible = (label == self.cfg.VERTEBRA_LABEL_ID).any(dim=(1, 2))
+        kidney_visible   = (label == self.cfg.KIDNEY_LABEL_ID).any(dim=(1, 2))
+        
+        self._vertebra_visible = vertebra_visible
+        self._kidney_visible = kidney_visible
+
+        start_mask = vertebra_visible & (self.scan_state == 0)
+        self.scan_state[start_mask] = 1
+
+        end_mask = kidney_visible & (self.scan_state == 1)
+        self.scan_state[end_mask] = 2
+
+        # -------------------------------------------------
+        # Visualization
+        # -------------------------------------------------
         if self.sim_cfg["vis_us"] and self.num_step % self.sim_cfg["vis_int"] == 0:
-            self.US_slicer.visualize(self.observation_mode)
+            self.US_slicer.visualize("US")
 
-        if self.sim_cfg["vis_seg_map"]:
-            self.US_slicer.update_plotter(
-                self.world_to_human_pos,
-                self.world_to_human_rot,
-                self.US_ee_pose_w[:, 0:3],
-                self.US_ee_pose_w[:, 3:7],
-            )
+
+        # -------------------------------------------------
+        # Debug (optional)
+        # -------------------------------------------------
+        if self.num_step % 30 == 0:
+            import matplotlib.pyplot as plt
+
+            if self.observation_mode == "US":
+                us0 = self._us_for_vis[0].detach().cpu().numpy()
+
+                plt.figure("Ultrasound (US)")
+                plt.clf()
+                plt.imshow(us0.cpu(), cmap="gray")
+                plt.title(f"US image @ step {self.num_step}")
+                plt.colorbar()
+                plt.pause(0.001)
+
+            elif self.observation_mode == "seg":
+                #label0 = self.US_slicer.label_img_tensor[0, :, :, 0]
+                us0 = self.US_slicer.us_img_tensor[0, :, :, 0].detach().cpu().numpy()
+                #label0 = self.US_slicer.label_img_tensor[0, :, :, 0].detach().cpu().numpy()
+                label0 = self._label_for_task[0].detach().cpu().numpy()
+                kidney_mask0 = (label0 == self.cfg.KIDNEY_LABEL_ID)
+
+                #plt.figure("Semantic label map")
+                #plt.figure("Ultrasound (visual only)")
+                plt.figure("US + Kidney Overlay")
+                plt.clf()
+                #plt.imshow(us0.cpu().numpy(), cmap="gray")  #cmap="tab20" #vmin=0,#vmax=255,
+                plt.imshow(us0, cmap="gray")
+                plt.imshow(kidney_mask0, cmap="jet", alpha=0.3)
+                #plt.title(f"Label map @ step {self.num_step}")
+                #plt.title(f"US image @ step {self.num_step}")
+                plt.title("Kidney overlay")
+                #plt.colorbar()
+                plt.pause(0.001)
+                print("Kidney pixel count:", kidney_mask0.sum())
 
         return observations
 
@@ -621,54 +778,57 @@ class roboticUSEnv(DirectRLEnv):
         )
 
     def _get_rewards(self) -> torch.Tensor:
-        # get current cmd pose
-        cur_human_ee_pos, cur_human_ee_quat = subtract_frame_transforms(
-            self.world_to_human_pos,
-            self.world_to_human_rot,
-            self.US_ee_pose_w[:, 0:3],
-            self.US_ee_pose_w[:, 3:7],
+        if self.observation_mode == "seg" and hasattr(self, "_label_for_task"):
+            label = self._label_for_task      # convex label
+        else:
+            label = self.US_slicer.label_img_tensor[:, :, :, 0]
+        
+        kidney_mask = (label == self.cfg.KIDNEY_LABEL_ID)
+        B, H, W = kidney_mask.shape
+        kidney_pixels = kidney_mask.sum(dim=(1, 2))
+        kidney_fraction = kidney_pixels / (H * W)
+        # --- kidney center ---
+        center_dist = torch.ones(B, device=self.sim.device)
+        for b in range(B):
+            mask_b = kidney_mask[b]
+            if mask_b.any():
+                ys, xs = torch.where(mask_b)
+                cy = ys.float().mean() / H
+                cx = xs.float().mean() / W
+                center_dist[b] = (cx - 0.5)**2 + (cy - 0.5)**2
+
+        # --- reward terms ---
+        r_visible = (kidney_pixels > 0).float()
+        r_area = kidney_fraction
+        #r_center = -center_dist
+        r_center = torch.exp(-15 * center_dist)
+        r_smooth = -0.01 * torch.norm(self.actions, dim=1)
+        reward = (
+            1.0 * r_visible +
+            14.0 * r_area +
+            6.0 * r_center +
+            r_smooth
         )
-        self.cur_cmd_pose = self.gt_motion_generator.human_cmd_state_from_ee_pose(
-            cur_human_ee_pos, cur_human_ee_quat
-        )
-        # gt_cmd, gt_cmd_pose = self.gt_motion_generator.generate_gt_human_cmd(cur_cmd_pose)
-        # print(cur_cmd_pose)
-
-        # add reward for getting closer to the target
-        cur_distance_to_goal = (
-            torch.norm(self.cur_cmd_pose[:, 0:2] - self.goal_cmd_pose[:, 0:2], dim=-1)
-            * self.w_pos
-        )
-        cur_distance_to_goal += torch.norm(
-            self.cur_cmd_pose[:, 2:3] - self.goal_cmd_pose[:, 2:3], dim=-1
-        )
-
-        reward = self.distance_to_goal - cur_distance_to_goal
-
-        self.distance_to_goal = cur_distance_to_goal
-
-        self.total_reward += reward
-        # print(self.total_reward)
-
-        # record current cmd pose
-        self.extras["cur_cmd_pose"] = self.cur_cmd_pose
-        # record current goal pose
-        self.extras["goal_cmd_pose"] = self.goal_cmd_pose
-        if scene_cfg["if_record_traj"]:
-            self.cmd_pose_trajs.append(self.cur_cmd_pose)
-
         return reward
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.termination_direct:
-            time_out = self.episode_length_buf >= self.max_episode_length - 1
+        if self.observation_mode == "seg" and hasattr(self, "_label_for_task"):
+            label = self._label_for_task
         else:
-            time_out = torch.zeros_like(self.episode_length_buf)
-        out_of_bounds = torch.zeros_like(
-            self.US_slicer.no_collide
-        )  # self.US_slicer.no_collide
+            label = self.US_slicer.label_img_tensor[:, :, :, 0]
 
-        return out_of_bounds, time_out
+        kidney_mask = (label == self.cfg.KIDNEY_LABEL_ID)
+        kidney_pixels = kidney_mask.sum(dim=(1, 2))
+        H, W = label.shape[1], label.shape[2]
+        kidney_fraction = kidney_pixels / (H * W)
+        if self.num_step % 50 == 0:
+            wandb.log({
+                "kidney_fraction": kidney_fraction.mean().item()
+            })   
+        terminated = (kidney_fraction > 0.20)
+        time_outs = self.episode_length_buf >= self.max_episode_length - 1
+
+        return terminated, time_outs
 
     def _move_towards_target(
         self,
@@ -972,3 +1132,4 @@ class roboticUSEnv(DirectRLEnv):
                 torch.save(self.cmd_pose_trajs, record_path + "cmd_pose_trajs.pt")
                 torch.save(self.goal_cmd_pose, record_path + "goal_cmd_pose.pt")
             self.cmd_pose_trajs = [self.cur_cmd_pose]
+        # -------------------------------------------------

@@ -2,19 +2,35 @@ from spinal_surgery.lab.sensors.ultrasound.label_img_slicer import LabelImgSlice
 from spinal_surgery.lab.sensors.ultrasound.simulate_US_conv import USSimulatorConv
 from spinal_surgery.lab.sensors.ultrasound.simulate_US_network import USSimulatorNetwork
 
-import cv2
 import numpy as np
 import torch
 from matplotlib import pyplot as plt
-import time
 
 
 class USSlicer(LabelImgSlicer):
-    # Class: US slicer
-    # Function: __init__
-    # Function: slice_US
-    # Function: update_plotter
+    """
+    USSlicer
 
+    Outputs (after calling slice_US):
+      - self.us_img_tensor: ultrasound intensity image (grayscale or model output)
+      - self.us_label_rgb_tensor: RGB semantic visualization of the (convex) label map slice
+                                 (THIS is what your supervisor wants)
+    """
+    def build_label_rgb_from_current_slice(self):
+        """
+        Build RGB visualization from current label slice.
+        Does NOT affect training.
+        """
+
+        # label_img_tensor shape in your code: (B, W, H, E)
+        # We take first slice in E dimension
+        label_hw = self.label_img_tensor[:, :, :, 0]
+
+        # convert to (B, H, W)
+        label_hw = label_hw.permute(0, 2, 1).contiguous()
+
+        # convert label IDs to RGB
+        self.us_label_rgb_tensor = self.label_to_rgb(label_hw)
     def __init__(
         self,
         us_cfg,
@@ -35,37 +51,23 @@ class USSlicer(LabelImgSlicer):
         max_distance=0.03,  # [m]
         body_label=120,
         height=0.13,
-        height_img=0.133,  # 0.133
+        height_img=0.133,
         visualize=True,
         plane_axes={"h": [0, 0, 1], "w": [1, 0, 0]},
         sim_mode="conv",
         us_generative_cfg=None,
+        # --- NEW: semantic RGB settings ---
+        enable_label_rgb=True,
+        palette_size=256,
+        palette_seed=0,
     ):
-        """
-        label maps: list of label maps (3D volumes)
-        num_envs: number of environments
-        plane_axes: dict of plane axes for imaging, in our case is 'x' and 'z' axes of the ee frame
-        x_z_range: range of x and z in mm in the human frame as a rectangle [[min_x, min_z, min_x_angle], [max_x, max_z, max_x_angle]]
-        init_x_z_y_angle: initial x, z human position, angle between ee x axis and human x axis in the xz plane
-        img_size: size of the image [w, h]
-        img_res: resolution of the image
-        label_res: resolution of the label map
-        max_distance: maximum distance for displaying us image
-        body_label: label of the body trunc
-        height: height of ee above the surface
-        height_img: height of the us image frame
-        visualize: whether to visualize the human frame
-        """
-
         # ------------------------------------------------------------
         # FIX: Never allow a boolean to overwrite the visualize() method.
-        # Store the flag under a different name.
         # ------------------------------------------------------------
         self.enable_visualization = bool(visualize)
 
         # ------------------------------------------------------------
-        # IMPORTANT: prevent base class from creating self.visualize = bool
-        # by forcing visualize=False in super().__init__
+        # prevent base class from overwriting self.visualize
         # ------------------------------------------------------------
         super().__init__(
             label_maps,
@@ -85,14 +87,18 @@ class USSlicer(LabelImgSlicer):
             body_label,
             height,
             height_img,
-            False,          # <-- was: visualize
+            False,  # do not pass visualize bool into base if it shadows visualize()
             plane_axes,
         )
 
+        # ------------------------------
+        # Ultrasound simulation settings
+        # ------------------------------
         self.sim_mode = sim_mode
         self.probe_type = "convex"
-        self.max_depth = 0.16  # try 18 cm
-        self.fan_angle_deg = 60.0
+        self.max_depth = 0.16          # meters (deeper view)
+        self.fan_angle_deg = 80.0      # degrees
+
         if self.sim_mode == "conv":
             self.us_sim = USSimulatorConv(us_cfg, device=device)
         elif self.sim_mode == "net":
@@ -106,9 +112,19 @@ class USSlicer(LabelImgSlicer):
         self.us_cfg = us_cfg
         self.if_use_ct = if_use_ct
 
+        # Apply label conversion map into volumes
         for i in range(self.n_human_types):
             for key, value in label_convert_map.items():
                 self.label_maps[i][self.label_maps[i] == key] = value
+
+        # ---------------------------------
+        # NEW: RGB semantic label rendering
+        # ---------------------------------
+        self.enable_label_rgb = bool(enable_label_rgb)
+        # Fixed palette (medical / semantic colors)
+        self._palette = self.build_medical_palette()  # (256, 3), float32 in [0,1]
+        # Will be populated in slice_US:
+        self.us_label_rgb_tensor = None  # (B, H, W, 3), float32 in [0,1]
 
         # construct random maps
         self.construct_T_maps()
@@ -140,10 +156,58 @@ class USSlicer(LabelImgSlicer):
             device=self.device,
         )
 
+    # ---------------------------------------------------------------------
+    # NEW: palette and label->RGB
+    # ---------------------------------------------------------------------
+    @staticmethod
+    def _build_palette(size: int, seed: int) -> torch.Tensor:
+        """
+        Build a deterministic palette: (size, 3), float32 in [0,1].
+        Label 0 is always black.
+        """
+        rng = np.random.default_rng(seed)
+        pal = rng.uniform(low=0.2, high=1.0, size=(size, 3)).astype(np.float32)
+        pal[0] = 0.0
+        return torch.from_numpy(pal)
+    def build_medical_palette(self) -> torch.Tensor:
+        """
+        Fixed organ colors.
+        IMPORTANT: adjust label IDs to your dataset.
+        Returns (256,3) float32 in [0,1].
+        """
+        palette = torch.zeros((256, 3), dtype=torch.float32, device=self.device)
+
+        # background
+        palette[0] = torch.tensor([0.0, 0.0, 0.0], device=self.device)
+
+        # Example mapping (CHANGE these IDs!)
+        #palette[1] = torch.tensor([1.0, 0.0, 0.0], device=self.device)  # kidney = red
+        #palette[15] = torch.tensor([1.0, 0.0, 0.0], device=self.device)  # kidney = red
+        #palette[2] = torch.tensor([0.0, 1.0, 0.0], device=self.device)  # liver = green
+        #palette[3] = torch.tensor([0.0, 0.0, 1.0], device=self.device)  # spleen = blue
+        #palette[4] = torch.tensor([1.0, 1.0, 0.0], device=self.device)  # spine = yellow
+        #palette[5] = torch.tensor([1.0, 0.0, 1.0], device=self.device)  # lung = magenta
+        #palette[0] = torch.tensor([0.0, 0.0, 0.0], device=self.device)      # background
+        palette[2]  = torch.tensor([1.0, 1.0, 0.0], device=self.device)  # yellow
+        palette[6]  = torch.tensor([1.0, 0.6, 0.3], device=self.device)  # orange
+        palette[8]  = torch.tensor([0.0, 1.0, 1.0], device=self.device)  # cyan
+        palette[12] = torch.tensor([0.0, 1.0, 0.0], device=self.device)  # green
+        palette[13] = torch.tensor([1.0, 0.0, 0.0], device=self.device)  # red
+        palette[15] = torch.tensor([0.0, 0.0, 0.6], device=self.device)  # dark blue
+        
+        return palette
+    def label_to_rgb(self, labels_hw: torch.Tensor) -> torch.Tensor:
+        """
+        labels_hw: (B, H, W), integer labels
+        returns:   (B, H, W, 3), float32 in [0,1]
+        """
+        # clamp to palette range
+        labels_hw = labels_hw.long().clamp_(0, 255)
+        return self._palette[labels_hw]
+
     # -------------------- your code continues unchanged --------------------
 
     def construct_T_maps(self):
-        # ... UNCHANGED ...
         self.env_to_human_inds = (
             torch.arange(self.num_envs, device=self.device) % self.n_human_types
         )
@@ -207,7 +271,6 @@ class USSlicer(LabelImgSlicer):
         )
 
     def construct_Vl_maps(self):
-        # ... UNCHANGED ...
         l_img_size = self.us_cfg["large_scale_resolution"]
         self.env_to_human_inds_Vl = self.env_to_human_inds.reshape((-1, 1)).repeat(
             1, l_img_size * l_img_size * l_img_size
@@ -269,7 +332,6 @@ class USSlicer(LabelImgSlicer):
     def slice_rand_maps(
         self, world_to_human_pos, world_to_human_quat, world_to_ee_pos, world_to_ee_quat
     ):
-        # ... UNCHANGED ...
         l_img_size = self.us_cfg["large_scale_resolution"]
         self.human_img_l_coords = self.get_human_img_coords(
             self.l_img_coords,
@@ -313,11 +375,20 @@ class USSlicer(LabelImgSlicer):
     def slice_US(
         self, world_to_human_pos, world_to_human_quat, world_to_ee_pos, world_to_ee_quat
     ):
-        # ... UNCHANGED (your original slice_US) ...
+        # 1) Always slice label/ct first (convex sector, mask etc)
         self.slice_label_img(
             world_to_human_pos, world_to_human_quat, world_to_ee_pos, world_to_ee_quat
         )
+        
+        print("Unique label IDs:", torch.unique(self.label_img_tensor))
 
+        # 2) Build RGB semantic label visualization (supervisor request)
+        if self.enable_label_rgb:
+            # label_img_tensor is (B, W, H, E). Convert to (B, H, W)
+            label_hw = self.label_img_tensor[:, :, :, 0].permute(0, 2, 1).contiguous()
+            self.us_label_rgb_tensor = self.label_to_rgb(label_hw)  # (B,H,W,3), float in [0,1]
+
+        # 3) Ultrasound simulation (keep your original logic)
         if self.sim_mode == "conv" or self.sim_mode == "both":
             self.slice_rand_maps(
                 world_to_human_pos,
@@ -369,6 +440,7 @@ class USSlicer(LabelImgSlicer):
                 ct_img_tensor.unsqueeze(1)
             ).permute((0, 1, 3, 2))
 
+        # 4) Ensure output is (B, H, W, C) for us_img_tensor (simulation output)
         self.us_img_tensor = self.us_img_tensor.reshape(
             (self.num_envs, -1, self.img_size[1], self.img_size[0])
         ).permute(0, 2, 3, 1)
@@ -390,51 +462,56 @@ class USSlicer(LabelImgSlicer):
             ).permute(0, 2, 3, 1)
 
     def visualize(self, key, first_n=10):
-        # ------------------------------------------------------------
-        # FIX: Use the dedicated flag; do NOT allow overwrite of method name.
-        # ------------------------------------------------------------
         if not self.enable_visualization:
             return
 
         super().visualize(key, first_n)
 
+        first_n = min(first_n, self.num_envs)
+
         if key == "US":
-            first_n = min(first_n, self.num_envs)
-
-            combined_US_img = (
-                self.us_img_tensor[:first_n, :, :, 0]
-                .permute(0, 2, 1)
-                .reshape((-1, self.img_size[1]))
-            )
-
-            combined_img_np = combined_US_img.cpu().numpy()
-
-            if self.sim_mode == "both":
-                combined_US_img_net = (
-                    self.us_net_img_tensor[:first_n, :, :, 0]
+            # Visualize ultrasound simulation output (grayscale)
+            if self.us_img_tensor.shape[-1] == 1:
+                combined_US_img = (
+                    self.us_img_tensor[:first_n, :, :, 0]
                     .permute(0, 2, 1)
                     .reshape((-1, self.img_size[1]))
                 )
-                combined_img_np_net = combined_US_img_net.cpu().numpy()
-
-            plt.figure(3, figsize=(first_n * 2, 3))
-            plt.clf()
-            plt.imshow(
-                (
-                    (combined_img_np.T - np.min(combined_img_np))
-                    / (np.max(combined_img_np) - np.min(combined_img_np) + 1e-8)
-                    * 255
-                ).astype(np.uint8),
-                cmap="gray",
-            )
-            plt.pause(0.0001)
-
-            if self.sim_mode == "both":
-                plt.figure(4, figsize=(first_n * 2, 3))
+                img_np = combined_US_img.cpu().numpy()
+                plt.figure(3, figsize=(first_n * 2, 3))
                 plt.clf()
                 plt.imshow(
-                    (combined_img_np_net.T / (np.max(combined_img_np_net) + 1e-8) * 255).astype(np.uint8),
+                    (
+                        (img_np.T - np.min(img_np))
+                        / (np.max(img_np) - np.min(img_np) + 1e-8)
+                        * 255
+                    ).astype(np.uint8),
                     cmap="gray",
                 )
                 plt.pause(0.0001)
+            else:
+                # if simulation ever returns RGB, show it directly
+                img = self.us_img_tensor[:first_n]  # (N,H,W,C)
+                img = img.detach().cpu()
+                img = img.permute(0, 2, 1, 3).reshape((-1, self.img_size[1], 3)).numpy()
+                plt.figure(3, figsize=(first_n * 2, 3))
+                plt.clf()
+                plt.imshow(np.clip(img, 0.0, 1.0))
+                plt.pause(0.0001)
+
+        if key == "LABEL_RGB":
+            # Visualize the semantic RGB label image (supervisor request)
+            if self.us_label_rgb_tensor is None:
+                return
+
+            rgb = self.us_label_rgb_tensor[:first_n]  # (N,H,W,3) in [0,1]
+            rgb = rgb.detach().cpu().permute(0, 2, 1, 3)  # match your orientation
+            rgb = rgb.reshape((-1, self.img_size[1], 3)).numpy()
+
+            plt.figure(5, figsize=(first_n * 2, 3))
+            plt.clf()
+            #plt.imshow(np.clip(rgb, 0.0, 1.0))
+            plt.imshow(np.clip(rgb, 0.0, 1.0), interpolation="nearest")
+            plt.title("Convex Label RGB (Semantic)")
+            plt.pause(0.0001)
 

@@ -205,14 +205,16 @@ class LabelImgSlicer(SurfaceMotionPlanner):
         # Cartesian image grid (x,z) where z is depth [0..max_depth]
         half_width = max_depth * np.tan(fan_angle / 2.0)  # meters
         x_lin = torch.linspace(-half_width, half_width, W, device=device)  # (W,)
-        z_lin = torch.linspace(0.0, max_depth, H, device=device)           # (H,)
+        probe_radius = 0.04  # meters (adjust)
+        z_lin = torch.linspace(0.0, max_depth, H, device=device)
 
         x_grid, z_grid = torch.meshgrid(x_lin, z_lin, indexing="ij")  # (W,H)
+        z_shifted = z_grid + probe_radius
 
         theta = torch.atan2(x_grid, z_grid + 1e-9)  # (W,H)
-        r = torch.sqrt(x_grid * x_grid + z_grid * z_grid)            # (W,H)
+        r = torch.sqrt(x_grid * x_grid + z_shifted * z_shifted)           # (W,H)
 
-        fan_mask_2d = (torch.abs(theta) <= (fan_angle / 2.0)) & (r <= max_depth)  # (W,H)
+        fan_mask_2d = (torch.abs(theta) <= (fan_angle / 2.0)) & (r >= probe_radius) & (r <= probe_radius + max_depth)  # (W,H)
 
         # probe-frame points (x,y,z) meters: z forward(depth), x lateral, y elevation
         if E > 1:

@@ -105,7 +105,14 @@ elif scene_cfg["robot"]["type"] == "fr3":
             float(robot_cfg["pos"][2]),
         ),  # ((0.0, -0.75, 0.4))
     )
+def _orient_convex_hw(self, img_wh: torch.Tensor) -> torch.Tensor:
+    # convert (B,W,H) → (B,H,W)
+    img_hw = img_wh.permute(0, 2, 1).contiguous()
 
+    # flip vertically so probe is at the top
+    img_hw = torch.flip(img_hw, dims=[1])
+
+    return img_hw
 # patient
 patient_cfg = scene_cfg["patient"]
 quat = R.from_euler("yxz", patient_cfg["euler_yxz"], degrees=True).as_quat()
@@ -183,7 +190,7 @@ class roboticUSEnvCfg(DirectRLEnvCfg):
     episode_length_s = scene_cfg["sim"]["episode_length"]  # 300
     action_scale = 1
     action_space = 3
-    observation_space = [1, 240, 200] #[1, 150, 200]
+    observation_space = [3, 240, 200] #[1, 150, 200]
     state_space = 0
     observation_scale = scene_cfg["observation"]["scale"]
     VERTEBRA_LABEL_ID = 7
@@ -563,6 +570,22 @@ class roboticUSEnv(DirectRLEnv):
         gy = us_img[:, :, 1:, :] - us_img[:, :, :-1, :]
         clarity = gx.abs().mean(dim=(1, 2, 3)) + gy.abs().mean(dim=(1, 2, 3))
         return clarity
+        cfg: roboticUSEnvCfg
+        # ADD THE FUNCTION HERE
+    def _orient_convex_hw(self, img_wh: torch.Tensor) -> torch.Tensor:
+        """
+        Convert slicer output (B,W,H) to ultrasound-style orientation (B,H,W)
+        """
+        if img_wh.dim() == 3:
+            img_hw = img_wh.permute(0, 2, 1).contiguous()
+        else:
+            img_hw = img_wh.permute(0, 2, 1, 3).contiguous()
+
+        # flip vertically so depth increases downward
+        img_hw = torch.flip(img_hw, dims=[1])
+
+        return img_hw
+
     def _get_observations(self) -> dict:
         # -------------------------------------------------
         # Pose extraction
@@ -611,21 +634,25 @@ class roboticUSEnv(DirectRLEnv):
 
         elif self.observation_mode == "seg":
         # 1) Compute label slice (for RL)
-            self.US_slicer.slice_US(
+            self.US_slicer.slice_label_img(
                 self.world_to_human_pos,
                 self.world_to_human_rot,
                 self.US_ee_pose_w[:, 0:3],
                 self.US_ee_pose_w[:, 3:7],
             )
-            seg_img = (
-                self.US_slicer.label_img_tensor.permute(0, 3, 1, 2)
-                * self.cfg.observation_scale
-            )    
-         # 2) ALSO compute ultrasound slice (for visualization)
-              
-            self._label_for_task = seg_img[:, 0]
-            
-            observations = {"policy": seg_img}
+            # (B, W, H) integer labels
+            label_wh = self.US_slicer.label_img_tensor[:, :, :, 0].to(torch.float32)
+
+            # (B, H, W) oriented correctly
+            label_hw = self._orient_convex_hw(label_wh)
+
+            # RL expects (B, C, H, W)
+            seg_img = label_hw.unsqueeze(1)  # (B,1,H,W)
+
+            observations = {"policy": seg_img * self.cfg.observation_scale}
+
+            # Use same tensor for reward/navigation
+            self._label_for_task = label_hw.to(torch.long)
 
         else:
             raise ValueError("Invalid observation mode")
@@ -636,7 +663,7 @@ class roboticUSEnv(DirectRLEnv):
         if self.observation_mode == "seg" and hasattr(self, "_label_for_task"):
             label = self._label_for_task          # (B, H, W) convex
         else:
-            label = self.US_slicer.label_img_tensor[:, :, :, 0]  # rectangular
+            label = self.US_slicer.label_img_tensor[:, :, :, 0].permute(0, 2, 1).contiguous()  # (B,H,W)
 
         vertebra_visible = (label == self.cfg.VERTEBRA_LABEL_ID).any(dim=(1, 2))
         kidney_visible   = (label == self.cfg.KIDNEY_LABEL_ID).any(dim=(1, 2))
@@ -654,7 +681,7 @@ class roboticUSEnv(DirectRLEnv):
         # Visualization
         # -------------------------------------------------
         if self.sim_cfg["vis_us"] and self.num_step % self.sim_cfg["vis_int"] == 0:
-            self.US_slicer.visualize("US")
+            self.US_slicer.visualize("LABEL_RGB")
 
 
         # -------------------------------------------------
@@ -674,25 +701,77 @@ class roboticUSEnv(DirectRLEnv):
                 plt.pause(0.001)
 
             elif self.observation_mode == "seg":
-                #label0 = self.US_slicer.label_img_tensor[0, :, :, 0]
-                us0 = self.US_slicer.us_img_tensor[0, :, :, 0].detach().cpu().numpy()
-                #label0 = self.US_slicer.label_img_tensor[0, :, :, 0].detach().cpu().numpy()
-                label0 = self._label_for_task[0].detach().cpu().numpy()
-                kidney_mask0 = (label0 == self.cfg.KIDNEY_LABEL_ID)
+                if self.num_step == 1:
+                    labels_all = self.US_slicer.label_img_tensor[..., 0]
+                    unique_ids = torch.unique(labels_all)
+                    print("All label IDs in segmentation volume:", unique_ids.cpu().tolist())
+                
+                # labels: (B, W, H)
+                label_wh = self.US_slicer.label_img_tensor[:, :, :, 0].to(torch.long)
 
-                #plt.figure("Semantic label map")
-                #plt.figure("Ultrasound (visual only)")
-                plt.figure("US + Kidney Overlay")
+                # apply SAME orientation as RL
+                label_hw = self._orient_convex_hw(label_wh)  # (B,H,W)
+
+                # pick env 0 for plotting
+                label2d = label_hw[0]  # (H,W)
+                if self.num_step == 5:
+                    unique_ids = torch.unique(label2d)
+
+                    for k in unique_ids.cpu().tolist():
+                        mask = (label2d == k).cpu().numpy()
+
+                        import matplotlib.pyplot as plt
+                        plt.figure(f"Label ID {k}")
+                        plt.imshow(mask, cmap="gray")
+                        plt.title(f"Segmentation mask for ID {k}")
+                        plt.axis("off")
+
+                if self.num_step % 10 == 0:
+                    u = torch.unique(label2d)
+                    print("Unique IDs in CURRENT slice:", u.detach().cpu().tolist())
+                    for k in u.detach().cpu().tolist():
+                        cnt = (label2d == k).sum().item()
+                        print(f"  id={k:>3} pixels={cnt}")
+
+                palette = torch.zeros((256,3), dtype=torch.uint8, device=label2d.device)
+
+                palette[0]  = torch.tensor([0,0,0], device=label2d.device)        # background
+                palette[2]  = torch.tensor([255,255,0], device=label2d.device)    # lung
+                palette[6]  = torch.tensor([255,180,120], device=label2d.device)  # soft tissue
+                palette[8]  = torch.tensor([0,255,255], device=label2d.device)    # muscle
+                palette[10] = torch.tensor([255,0,255], device=label2d.device)    # organ tissue
+                palette[12] = torch.tensor([144,238,144], device=label2d.device)      # skin / fat
+                palette[13] = torch.tensor([255,0,0], device=label2d.device)      # bone
+                palette[15] = torch.tensor([0,0,200], device=label2d.device)  # main organ class
+
+
+                rgb = palette[label2d].detach().cpu().numpy()  # (H,W,3)
+                # --- get CT slice for overlay ---
+                ct_wh = self.US_slicer.ct_img_tensor[..., 0]
+                ct_hw = self._orient_convex_hw(ct_wh)[0].detach().cpu().numpy()
+                ct_hw = (ct_hw - ct_hw.min()) / (ct_hw.max() - ct_hw.min() + 1e-6)
+
+
+                plt.figure("Convex Semantic Label")
                 plt.clf()
-                #plt.imshow(us0.cpu().numpy(), cmap="gray")  #cmap="tab20" #vmin=0,#vmax=255,
-                plt.imshow(us0, cmap="gray")
-                plt.imshow(kidney_mask0, cmap="jet", alpha=0.3)
-                #plt.title(f"Label map @ step {self.num_step}")
-                #plt.title(f"US image @ step {self.num_step}")
-                plt.title("Kidney overlay")
-                #plt.colorbar()
+                plt.imshow(ct_hw[::-1], cmap="gray")
+                plt.imshow(rgb[::-1], alpha=0.5, interpolation="nearest")
+                #plt.imshow(rgb, interpolation="nearest")
+                #plt.imshow(rgb[::-1], interpolation="nearest")
+                plt.title("Convex Label Map (Semantic RGB)")
+                plt.axis("off")
+                import matplotlib.patches as mpatches
+                legend_items = [
+                    mpatches.Patch(color=(1,1,0), label="Lung (ID 2)"),
+                    mpatches.Patch(color=(1,0.7,0.5), label="Soft tissue (ID 6)"),
+                    mpatches.Patch(color=(0,1,1), label="Muscle (ID 8)"),
+                    mpatches.Patch(color=(1,0,1), label="Organ tissue (ID 10)"),
+                    mpatches.Patch(color=(0.56,0.93,0.56), label="Skin / Fat (ID 12)"),
+                    mpatches.Patch(color=(1,0,0), label="Bone / Vertebra (ID 13)"),
+                    mpatches.Patch(color=(0,0,0.6), label="Kidney (ID 15)")
+                ]
+                plt.legend(handles=legend_items,loc="center left",bbox_to_anchor=(1.02, 0.5),frameon=True)
                 plt.pause(0.001)
-                print("Kidney pixel count:", kidney_mask0.sum())
 
         return observations
 
@@ -787,28 +866,20 @@ class roboticUSEnv(DirectRLEnv):
         B, H, W = kidney_mask.shape
         kidney_pixels = kidney_mask.sum(dim=(1, 2))
         kidney_fraction = kidney_pixels / (H * W)
-        # --- kidney center ---
-        center_dist = torch.ones(B, device=self.sim.device)
-        for b in range(B):
-            mask_b = kidney_mask[b]
-            if mask_b.any():
-                ys, xs = torch.where(mask_b)
-                cy = ys.float().mean() / H
-                cx = xs.float().mean() / W
-                center_dist[b] = (cx - 0.5)**2 + (cy - 0.5)**2
+        # initialize previous value
+        if not hasattr(self, "prev_kidney_fraction"):
+            self.prev_kidney_fraction = kidney_fraction.clone()
+        # compute progress
+        progress = kidney_fraction - self.prev_kidney_fraction
+        # clamp progress to avoid unstable spikes
+        progress = torch.clamp(progress, min=-0.05, max=0.05)
 
-        # --- reward terms ---
-        r_visible = (kidney_pixels > 0).float()
-        r_area = kidney_fraction
-        #r_center = -center_dist
-        r_center = torch.exp(-15 * center_dist)
-        r_smooth = -0.01 * torch.norm(self.actions, dim=1)
-        reward = (
-            1.0 * r_visible +
-            14.0 * r_area +
-            6.0 * r_center +
-            r_smooth
-        )
+        reward = (2.0 * kidney_fraction + 4.0 * progress)
+    
+        #reward = kidney_fraction  #i added
+        # update previous state
+        self.prev_kidney_fraction = kidney_fraction.clone()
+        
         return reward
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:

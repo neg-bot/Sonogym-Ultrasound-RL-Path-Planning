@@ -179,12 +179,18 @@ class LabelImgSlicer(SurfaceMotionPlanner):
         for i in range(self.n_human_types):
             inds = slice(i, None, self.n_human_types)
 
-            coords = human_vox[inds].long()
+            #coords = human_vox[inds].long()
+            coords = torch.round(human_vox[inds]).long()
             sampled_label = self.label_maps[i][coords[:, :, 0], coords[:, :, 1], coords[:, :, 2]]
             sampled_ct = self.ct_maps[i][coords[:, :, 0], coords[:, :, 1], coords[:, :, 2]]
 
             self.label_img_tensor[inds] = sampled_label.reshape(-1, W, H, E).to(torch.uint8)
             self.ct_img_tensor[inds] = sampled_ct.reshape(-1, W, H, E)
+            
+        for b in range(self.label_img_tensor.shape[0]):
+            for e in range(self.label_img_tensor.shape[3]):
+                slice_2d = self.label_img_tensor[b, :, :, e]
+                self.label_img_tensor[b, :, :, e] = self.bilateral_filter_pytorch(slice_2d)
 
         self.check_collision(self.label_img_tensor, self.ct_img_tensor)
 
@@ -243,7 +249,8 @@ class LabelImgSlicer(SurfaceMotionPlanner):
 
         for i in range(self.n_human_types):
             inds = slice(i, None, self.n_human_types)
-            coords = human_vox[inds].long()
+            #coords = human_vox[inds].long()
+            coords = torch.round(human_vox[inds]).long()
 
             sampled_label = self.label_maps[i][coords[:, :, 0], coords[:, :, 1], coords[:, :, 2]]
             sampled_ct = self.ct_maps[i][coords[:, :, 0], coords[:, :, 1], coords[:, :, 2]]
@@ -258,7 +265,12 @@ class LabelImgSlicer(SurfaceMotionPlanner):
             else:
                 self.label_img_tensor[inds, :, :, 0] = sampled_label.reshape(-1, W, H).to(torch.uint8)
                 self.ct_img_tensor[inds, :, :, 0] = sampled_ct.reshape(-1, W, H)
-
+                
+        for b in range(self.label_img_tensor.shape[0]):
+            for e in range(self.label_img_tensor.shape[3]):
+                slice_2d = self.label_img_tensor[b, :, :, e]
+                self.label_img_tensor[b, :, :, e] = self.bilateral_filter_pytorch(slice_2d)
+                
         self.check_collision(self.label_img_tensor, self.ct_img_tensor)
 
     # ---------------------------------------------------------
@@ -307,18 +319,29 @@ class LabelImgSlicer(SurfaceMotionPlanner):
         return kernel.view(1, 1, size, size).to(self.device)
 
     def bilateral_filter_pytorch(self, seg_tensor):
-        unique_labels = torch.unique(seg_tensor)
+        """
+        seg_tensor: (W, H)
+        returns:    (W, H)
+        """
+        seg_tensor = seg_tensor.to(torch.int64)
         smoothed_seg = seg_tensor.clone()
+
+        unique_labels = torch.unique(seg_tensor)
 
         for label in unique_labels:
             if int(label.item()) == 0:
                 continue
-            mask = (seg_tensor == label).float()
-            smoothed = F.conv2d(mask, self.kernel, padding=self.kernel.shape[-1] // 2, groups=1)
+
+            # --- FIX: make it 4D ---
+            mask = (seg_tensor == label).float().unsqueeze(0).unsqueeze(0)  # (1,1,W,H)
+
+            smoothed = F.conv2d(mask, self.kernel, padding=self.kernel.shape[-1] // 2)
+
+            smoothed = smoothed[0, 0]  # back to (W,H)
+
             smoothed_seg[smoothed > 0.5] = label
 
-        return smoothed_seg
-
+        return smoothed_seg.to(torch.uint8)
     # ---------------------------------------------------------
     # Visualization
     # ---------------------------------------------------------
